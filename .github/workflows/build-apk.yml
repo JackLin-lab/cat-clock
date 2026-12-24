@@ -1,0 +1,560 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Add Android platform
+        run: npx cap add android
+
+      - name: Lock screen to portrait
+        run: |
+          sed -i 's|<activity|<activity android:screenOrientation="portrait"|' android/app/src/main/AndroidManifest.xml
+
+      - name: Native alarm (full screen, service, permissions)
+        run: |
+          cat > android/app/src/main/java/com/jacklinlab/catclock/MainActivity.java <<'JAVA'
+          package com.jacklinlab.catclock;
+
+          import android.Manifest;
+          import android.app.NotificationManager;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.provider.Settings;
+          import android.content.pm.PackageManager;
+          import android.os.Build;
+          import android.os.Bundle;
+          import androidx.core.view.WindowCompat;
+          import androidx.core.view.WindowInsetsCompat;
+          import androidx.core.view.WindowInsetsControllerCompat;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+              @Override
+              public void onCreate(Bundle savedInstanceState) {
+                  registerPlugin(AlarmPlugin.class);
+                  super.onCreate(savedInstanceState);
+                  // 固定文字比例，不隨手機「字型大小」設定放大
+                  getBridge().getWebView().getSettings().setTextZoom(100);
+                  hideBars();
+                  if (Build.VERSION.SDK_INT >= 33
+                          && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                      requestPermissions(new String[] { Manifest.permission.POST_NOTIFICATIONS }, 1);
+                  }
+                  // Android 14 以上：若未允許「全螢幕通知」，帶使用者到設定頁開啟
+                  if (Build.VERSION.SDK_INT >= 34
+                          && !getSystemService(NotificationManager.class).canUseFullScreenIntent()) {
+                      startActivity(new Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT,
+                              Uri.parse("package:" + getPackageName())));
+                  }
+              }
+
+              @Override
+              public void onWindowFocusChanged(boolean hasFocus) {
+                  super.onWindowFocusChanged(hasFocus);
+                  if (hasFocus) hideBars();
+              }
+
+              private void hideBars() {
+                  WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
+                  WindowInsetsControllerCompat c = WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
+                  c.setSystemBarsBehavior(WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                  c.hide(WindowInsetsCompat.Type.systemBars());
+              }
+          }
+          JAVA
+          cat > android/app/src/main/java/com/jacklinlab/catclock/AlarmPlugin.java <<'JAVA'
+          package com.jacklinlab.catclock;
+
+          import android.app.AlarmManager;
+          import android.app.PendingIntent;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.os.Build;
+          import android.util.Base64;
+          import com.getcapacitor.JSObject;
+          import com.getcapacitor.Plugin;
+          import com.getcapacitor.PluginCall;
+          import com.getcapacitor.PluginMethod;
+          import com.getcapacitor.annotation.CapacitorPlugin;
+          import java.io.File;
+          import java.io.FileOutputStream;
+
+          @CapacitorPlugin(name = "PuppyAlarm")
+          public class AlarmPlugin extends Plugin {
+
+              private static PendingIntent alarmIntent(Context ctx, long end, String sound, int seconds, int days, int dur) {
+              Intent i = new Intent(ctx, AlarmService.class);
+                  i.putExtra("end", end);
+                  i.putExtra("sound", sound);
+                  i.putExtra("seconds", seconds);
+                  i.putExtra("days", days);
+                  i.putExtra("dur", dur);
+                  int flags = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE;
+                  return Build.VERSION.SDK_INT >= 26
+                          ? PendingIntent.getForegroundService(ctx, 1, i, flags)
+                          : PendingIntent.getService(ctx, 1, i, flags);
+              }
+
+              static void setAlarm(Context ctx, long end, String sound, int seconds, int days, int dur) {
+                  PendingIntent show = PendingIntent.getActivity(ctx, 2,
+                          new Intent(ctx, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
+                  long at = Math.max(System.currentTimeMillis(), end - 3000);
+                  AlarmManager am = (AlarmManager) ctx.getSystemService(Context.ALARM_SERVICE);
+                  am.setAlarmClock(new AlarmManager.AlarmClockInfo(at, show), alarmIntent(ctx, end, sound, seconds, days, dur));
+              }
+
+              private AlarmManager alarms() {
+                  return (AlarmManager) getContext().getSystemService(Context.ALARM_SERVICE);
+              }
+
+              @PluginMethod
+              public void schedule(PluginCall call) {
+                  try {
+                      AlarmService.stoppedByUser = false;
+                      AlarmService.restartEnd = 0;
+                      setAlarm(getContext(), Long.parseLong(call.getString("end")), call.getString("sound", "bark"),
+                              call.getInt("seconds", 600).intValue(), call.getInt("days", 0).intValue(), call.getInt("dur", 0).intValue());
+                      call.resolve();
+                  } catch (Exception e) {
+                      call.reject(String.valueOf(e.getMessage()));
+                  }
+              }
+
+              @PluginMethod
+              public void cancel(PluginCall call) {
+                  alarms().cancel(alarmIntent(getContext(), 0, "bark", 0, 0, 0));
+                  getContext().stopService(new Intent(getContext(), AlarmService.class));
+                  call.resolve();
+              }
+
+              @PluginMethod
+              public void saveSound(PluginCall call) {
+                  try {
+                      byte[] data = Base64.decode(call.getString("data"), Base64.DEFAULT);
+                      FileOutputStream out = new FileOutputStream(new File(getContext().getFilesDir(), "custom_ring"));
+                      out.write(data);
+                      out.close();
+                      call.resolve();
+                  } catch (Exception e) {
+                      call.reject(String.valueOf(e.getMessage()));
+                  }
+              }
+
+              @PluginMethod
+              public void status(PluginCall call) {
+                  JSObject r = new JSObject();
+                  r.put("ringing", AlarmService.ringing);
+                  r.put("stopped", AlarmService.stoppedByUser);
+              r.put("restart", String.valueOf(AlarmService.restartEnd));
+                  call.resolve(r);
+              }
+          }
+          JAVA
+          cat > android/app/src/main/java/com/jacklinlab/catclock/AlarmService.java <<'JAVA'
+          package com.jacklinlab.catclock;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.app.Service;
+          import android.content.Intent;
+          import android.content.pm.ServiceInfo;
+          import android.media.AudioAttributes;
+          import android.media.AudioManager;
+          import android.media.MediaPlayer;
+          import android.os.Build;
+          import android.os.Handler;
+          import android.os.IBinder;
+          import android.os.Looper;
+          import android.os.PowerManager;
+          import androidx.core.app.NotificationCompat;
+          import java.io.File;
+
+          public class AlarmService extends Service {
+              static volatile boolean ringing = false;
+              static volatile boolean stoppedByUser = false;
+              static volatile long restartEnd = 0;
+              private static final String CHANNEL = "puppy_alarm";
+              private final Handler handler = new Handler(Looper.getMainLooper());
+              private String curSound = "bark";
+              private int curSeconds = 600, curDur = 0;
+              private MediaPlayer player;
+              private PowerManager.WakeLock wake;
+
+              @Override
+              public IBinder onBind(Intent intent) {
+                  return null;
+              }
+
+              @Override
+              public int onStartCommand(Intent intent, int flags, int startId) {
+                  if (intent != null && "restart".equals(intent.getAction())) {
+                  int d = intent.getIntExtra("dur", 0);
+                  if (d > 0) {
+                      long ne = System.currentTimeMillis() + d * 1000L;
+                      restartEnd = ne;
+                      stoppedByUser = false;
+                      AlarmPlugin.setAlarm(this, ne, intent.getStringExtra("sound"),
+                              intent.getIntExtra("seconds", 600), 0, d);
+                  } else {
+                      stoppedByUser = true;
+                  }
+                  stopSelf();
+                  return START_NOT_STICKY;
+              }
+              if (intent == null || "stop".equals(intent.getAction())) {
+                      stoppedByUser = true;
+                      stopSelf();
+                      return START_NOT_STICKY;
+                  }
+                  long end = intent.getLongExtra("end", 0);
+                  curSound = intent.getStringExtra("sound");
+                  curSeconds = intent.getIntExtra("seconds", 600);
+                  curDur = intent.getIntExtra("dur", 0);
+                  release();
+                  ringing = true;
+                  showNotification(end);
+
+                  final String sound = intent.getStringExtra("sound");
+                  int seconds = Math.min(600, Math.max(1, intent.getIntExtra("seconds", 600)));
+                  long lead = Math.min(3000, Math.max(0, end - System.currentTimeMillis()));
+
+                  // 每週重複：響鈴時就排好下一次，不必開啟 App
+                  int days = intent.getIntExtra("days", 0);
+                  if ((days & 127) != 0) {
+                      long next = end;
+                      do {
+                          next += 86400000L;
+                      } while ((days & (1 << (int) (((next + 28800000L) / 86400000L + 4) % 7))) == 0);
+                      AlarmPlugin.setAlarm(this, next, sound, seconds, days, 0);
+                  }
+
+                  PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+                  wake = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "puppy:alarm");
+                  wake.acquire(lead + seconds * 1000L + 5000);
+
+                  MediaPlayer beeps = null;   // 已取消最後 3 秒提示音
+                  if (beeps != null) {
+                      player = beeps;
+                      beeps.seekTo((int) (3000 - lead));
+                      beeps.start();
+                  }
+                  handler.postDelayed(() -> playRing(sound), lead);
+                  handler.postDelayed(() -> stopSelf(), lead + seconds * 1000L);
+                  return START_NOT_STICKY;
+              }
+
+              private AudioAttributes alarmAudio() {
+                  return new AudioAttributes.Builder()
+                          .setUsage(AudioAttributes.USAGE_ALARM)
+                          .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                          .build();
+              }
+
+              private MediaPlayer fromRaw(String name) {
+                  int id = getResources().getIdentifier(name, "raw", getPackageName());
+                  if (id == 0) return null;
+                  AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
+                  return MediaPlayer.create(this, id, alarmAudio(), am.generateAudioSessionId());
+              }
+
+              private void playRing(String sound) {
+                  if (player != null) player.release();
+                  player = null;
+                  if ("custom".equals(sound)) {
+                      try {
+                          MediaPlayer p = new MediaPlayer();
+                          p.setAudioAttributes(alarmAudio());
+                          p.setDataSource(new File(getFilesDir(), "custom_ring").getAbsolutePath());
+                          p.prepare();
+                          player = p;
+                      } catch (Exception e) {
+                          player = fromRaw("ring_bell");
+                      }
+                  } else {
+                      player = fromRaw("ring_" + sound);
+                  }
+                  if (player == null) player = fromRaw("ring_bark");
+                  if (player != null) {
+                      player.setLooping(true);
+                      player.start();
+                  }
+              }
+
+              private void showNotification(long end) {
+                  if (Build.VERSION.SDK_INT >= 26) {
+                      NotificationChannel ch = new NotificationChannel(CHANNEL, "倒數鬧鐘", NotificationManager.IMPORTANCE_HIGH);
+                      ch.setSound(null, null);
+                      ((NotificationManager) getSystemService(NOTIFICATION_SERVICE)).createNotificationChannel(ch);
+                  }
+                  PendingIntent open = PendingIntent.getActivity(this, 3,
+                          new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
+                  PendingIntent stop = PendingIntent.getService(this, 4,
+                          new Intent(this, AlarmService.class).setAction("stop"), PendingIntent.FLAG_IMMUTABLE);
+                  PendingIntent restart = PendingIntent.getService(this, 6,
+                  new Intent(this, AlarmService.class).setAction("restart")
+                          .putExtra("dur", curDur).putExtra("sound", curSound).putExtra("seconds", curSeconds),
+                  PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+          PendingIntent full = PendingIntent.getActivity(this, 5,
+                          new Intent(this, AlarmActivity.class).putExtra("end", end)
+                  .putExtra("dur", curDur).putExtra("sound", curSound).putExtra("seconds", curSeconds)
+                                  .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                          PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+                  Notification n = new NotificationCompat.Builder(this, CHANNEL)
+                          .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+                          .setContentTitle("⏰ 貓咪時鐘：倒數結束")
+                          .setContentText("點「停止」關閉鈴聲")
+                          .setCategory(NotificationCompat.CATEGORY_ALARM)
+                          .setPriority(NotificationCompat.PRIORITY_MAX)
+                          .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                          .setContentIntent(open)
+                          .setFullScreenIntent(full, true)
+                          .addAction(0, "停止", stop)
+                          .addAction(curDur > 0 ? 0 : 0, curDur > 0 ? "重新啟動" : "", curDur > 0 ? restart : null)
+                          .setOngoing(true)
+                          .build();
+                  if (Build.VERSION.SDK_INT >= 29) {
+                      startForeground(7, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
+                  } else {
+                      startForeground(7, n);
+                  }
+              }
+
+              private void release() {
+                  handler.removeCallbacksAndMessages(null);
+                  if (player != null) {
+                      player.release();
+                      player = null;
+                  }
+                  if (wake != null && wake.isHeld()) wake.release();
+                  ringing = false;
+              }
+
+              @Override
+              public void onDestroy() {
+                  release();
+                  super.onDestroy();
+              }
+          }
+          JAVA
+          cat > android/app/src/main/java/com/jacklinlab/catclock/AlarmActivity.java <<'JAVA'
+          package com.jacklinlab.catclock;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.graphics.Color;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.view.Gravity;
+          import android.view.WindowManager;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
+
+          /** 鎖定或關閉螢幕時跳出的「時間到」畫面 */
+          public class AlarmActivity extends Activity {
+              private final Handler handler = new Handler(Looper.getMainLooper());
+              private TextView title;
+              private long end;
+              private int dur, seconds;
+              private String sound;
+
+              private final Runnable update = new Runnable() {
+                  @Override
+                  public void run() {
+                      if (!AlarmService.ringing) {
+                          finish();
+                          return;
+                      }
+                      long left = end - System.currentTimeMillis();
+                      title.setText(left > 0 ? String.valueOf((left + 999) / 1000) : "🐱\n時間到！");
+                      handler.postDelayed(this, 200);
+                  }
+              };
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  if (Build.VERSION.SDK_INT >= 27) {
+                      setShowWhenLocked(true);
+                      setTurnScreenOn(true);
+                  } else {
+                      getWindow().addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED
+                              | WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON);
+                  }
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  end = getIntent().getLongExtra("end", 0);
+          dur = getIntent().getIntExtra("dur", 0);
+          seconds = getIntent().getIntExtra("seconds", 600);
+          sound = getIntent().getStringExtra("sound");
+
+              LinearLayout box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setGravity(Gravity.CENTER);
+                  box.setBackgroundColor(Color.rgb(56, 169, 255));
+                  box.setPadding(60, 60, 60, 60);
+
+                  title = new TextView(this);
+                  title.setTextSize(56);
+                  title.setTextColor(Color.WHITE);
+                  title.setGravity(Gravity.CENTER);
+                  box.addView(title);
+
+                  LinearLayout row = new LinearLayout(this);
+          row.setOrientation(LinearLayout.HORIZONTAL);
+          Button stop = new Button(this);
+                  stop.setText("停止");
+                  stop.setTextSize(26);
+                  stop.setTextColor(Color.rgb(198, 40, 40));
+                  stop.setBackgroundColor(Color.WHITE);
+                  stop.setOnClickListener(v -> {
+                      startService(new Intent(this, AlarmService.class).setAction("stop"));
+                      finish();
+                  });
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, 260, 1f);
+          row.addView(stop, lp);
+          if (dur > 0) {
+              Button re = new Button(this);
+              re.setText("重新啟動");
+              re.setTextSize(24);
+              re.setTextColor(Color.WHITE);
+              re.setBackgroundColor(Color.rgb(198, 40, 40));
+              re.setOnClickListener(v -> {
+                  startService(new Intent(this, AlarmService.class).setAction("restart")
+                          .putExtra("dur", dur).putExtra("sound", sound).putExtra("seconds", seconds));
+                  finish();
+              });
+              LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(0, 260, 1f);
+              lp2.leftMargin = 24;
+              row.addView(re, lp2);
+          }
+          LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(
+                  LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+          rp.topMargin = 140;
+          box.addView(row, rp);
+                  setContentView(box);
+              }
+
+              @Override
+              protected void onNewIntent(Intent intent) {
+                  super.onNewIntent(intent);
+                  end = intent.getLongExtra("end", 0);
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  handler.post(update);
+              }
+
+              @Override
+              protected void onPause() {
+                  handler.removeCallbacks(update);
+                  super.onPause();
+              }
+          }
+          JAVA
+          python3 - <<'PY'
+          p = 'android/app/src/main/AndroidManifest.xml'
+          m = open(p).read()
+          names = ['POST_NOTIFICATIONS', 'USE_EXACT_ALARM', 'SCHEDULE_EXACT_ALARM', 'FOREGROUND_SERVICE',
+                   'FOREGROUND_SERVICE_MEDIA_PLAYBACK', 'WAKE_LOCK', 'VIBRATE', 'USE_FULL_SCREEN_INTENT']
+          perms = ''.join(f'    <uses-permission android:name="android.permission.{n}" />\n' for n in names)
+          service = '    <service android:name=".AlarmService" android:exported="false" android:foregroundServiceType="mediaPlayback" />\n    '
+          service += '<activity android:name=".AlarmActivity" android:exported="false" android:showWhenLocked="true" android:turnScreenOn="true" android:screenOrientation="portrait" android:launchMode="singleInstance" android:taskAffinity="" android:excludeFromRecents="true" android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen" />\n    '
+          m = m.replace('</application>', service + '</application>', 1).replace('</manifest>', perms + '</manifest>')
+          assert '.AlarmService' in m
+          open(p, 'w').write(m)
+          PY
+
+      - name: Make alarm sounds
+        run: |
+          which ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+          python3 - <<'PY'
+          import math, os, re, array, base64, subprocess, wave
+          RATE = 22050
+          OUT = 'android/app/src/main/res/raw'
+          os.makedirs(OUT, exist_ok=True)
+          html = open('www/index.html', encoding='utf-8').read()
+          mp3 = base64.b64decode(re.search(r"BARK_URI='data:audio/mpeg;base64,([^']+)'", html).group(1))
+          bark = array.array('h', subprocess.run(['ffmpeg', '-v', 'error', '-i', 'pipe:0', '-f', 's16le', '-ac', '1',
+              '-ar', str(RATE), 'pipe:1'], input=mp3, capture_output=True, check=True).stdout)
+
+          def add(buf, at, f, length, kind):
+              start, n = int(at * RATE), int(length * RATE)
+              for i in range(min(n, len(buf) - start)):
+                  ph = (f * i / RATE) % 1
+                  w = math.sin(2 * math.pi * ph) if kind == 'sine' else (1 if ph < .5 else -1) if kind == 'square' else 2 * ph - 1
+                  buf[start + i] += .95 * w * min(1, i / (RATE * .01), (n - i) / (RATE * .02))
+
+          PATTERNS = {
+              'bell': ('sine', 1.1, [(880, .18, 0), (1100, .18, .22), (1320, .3, .45)]),
+              'beep': ('square', .7, [(1000, .07, 0), (1000, .07, .13)]),
+              'melody': ('sine', 2.0, [(f, .16, i * .16) for i, f in enumerate([523, 659, 784, 1047, 784, 659, 523])]),
+              'alert': ('saw', .55, [(1500, .1, 0), (800, .1, .14)]),
+              'gentle': ('sine', 1.8, [(440, .35, 0), (550, .35, .4), (660, .4, .8)]),
+          }
+          def save(name, buf):
+              with wave.open(f'{OUT}/{name}.wav', 'wb') as w:
+                  w.setnchannels(1); w.setsampwidth(2); w.setframerate(RATE)
+                  w.writeframes(array.array('h', [int(max(-1, min(1, x)) * 32767) for x in buf]).tobytes())
+              print('made', name)
+
+          beeps = [0.0] * (RATE * 3)
+          for k in range(3):
+              add(beeps, k, 2200, .3, 'square')
+          save('last3', beeps)
+
+          buf = [0.0] * int(RATE * 8.1)
+          for k in range(9):
+              start, gain = int(k * .9 * RATE), 1.0 + 0.15 * k / 8
+              for j in range(min(len(bark), len(buf) - start)):
+                  buf[start + j] += max(-1.0, min(1.0, bark[j] / 32768 * gain))
+          save('ring_bark', buf)
+
+          for name, (kind, every, notes) in PATTERNS.items():
+              reps = math.ceil(8 / every)
+              buf = [0.0] * round(RATE * every * reps)
+              for k in range(reps):
+                  for f, length, at in notes:
+                      add(buf, k * every + at, f, length, kind)
+              save('ring_' + name, buf)
+          PY
+
+      - name: Sync web assets
+        run: npx cap sync android
+
+      - name: Build debug APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: cat-clock-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
